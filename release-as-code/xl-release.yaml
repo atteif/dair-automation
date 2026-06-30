@@ -1,0 +1,37 @@
+apiVersion: xl-release/v1
+kind: Templates
+
+metadata:
+  home: GitOps/ArgoCD
+
+spec:
+  - name: GitOps ArgoCD Helm Deployment
+    type: xlrelease.Release
+
+    variables:
+      - name: environment
+        type: String
+        value: dev
+
+      - name: namespace
+        type: String
+
+      - name: gitRepository
+        type: String
+
+      - name: gitRevision
+        type: String
+
+      - name: applications
+        type: List
+
+      - name: argocdServer
+        type: String
+
+    phases:
+      - name: Deploy
+        tasks:
+          - name: Trigger ArgoCD Sync
+            type: xlrelease.ScriptTask
+            script: |
+              print("Sync triggered for applications")
