@@ -1,0 +1,334 @@
+---
+apiVersion: xl-release/v1
+kind: Templates
+metadata:
+  name: "GitOps Dynamic Deployment v2 - Modular"
+  home: "Folders/GitOps"
+spec:
+  - template: "Dynamic ArgoCD GitOps Deployment (Modular)"
+    description: |
+      Template modulaire de déploiement GitOps via ArgoCD.
+      Chaque tâche exécute un module Python indépendant.
+
+    variables:
+      - key: componentName
+        type: xlrelease.StringVariable
+        label: "Composant à déployer"
+        required: true
+
+      - key: targetEnvironments
+        type: xlrelease.ListStringVariable
+        label: "Environnements cibles"
+        required: true
+
+      - key: imageTag
+        type: xlrelease.StringVariable
+        label: "Tag de l'image Docker"
+        required: true
+        value: "latest"
+
+      - key: dryRun
+        type: xlrelease.BooleanVariable
+        label: "Dry Run"
+        value: false
+
+      - key: gitlabProjectId
+        type: xlrelease.StringVariable
+        label: "GitLab Project"
+        value: "devops/gitops-repo"
+        showOnReleaseStart: false
+
+      # Variables calculées (non affichées au démarrage)
+      - key: componentsYaml
+        type: xlrelease.StringVariable
+        showOnReleaseStart: false
+      - key: environmentsYaml
+        type: xlrelease.StringVariable
+        showOnReleaseStart: false
+      - key: componentConfig
+        type: xlrelease.MapStringStringVariable
+        showOnReleaseStart: false
+      - key: releaseBranch
+        type: xlrelease.StringVariable
+        showOnReleaseStart: false
+      - key: mergeRequestIid
+        type: xlrelease.IntegerVariable
+        showOnReleaseStart: false
+      - key: argocdAppSpecs
+        type: xlrelease.MapStringStringVariable
+        showOnReleaseStart: false
+      - key: needsApproval
+        type: xlrelease.BooleanVariable
+        showOnReleaseStart: false
+        value: false
+      - key: approvalEnvs
+        type: xlrelease.ListStringVariable
+        showOnReleaseStart: false
+      - key: deploymentReport
+        type: xlrelease.StringVariable
+        showOnReleaseStart: false
+      - key: overallSuccess
+        type: xlrelease.BooleanVariable
+        showOnReleaseStart: false
+
+    scriptUsername: "admin"
+    scriptUserPassword: "admin"
+
+    phases:
+      # =====================================================
+      # PHASE 1: INITIALISATION
+      # =====================================================
+      - phase: "1 - Initialisation"
+        color: "#0099CC"
+        tasks:
+          - name: "1.1 - Lire le catalogue des composants"
+            type: xlrelease.ScriptTask
+            script: |
+              # Charger et exécuter le module
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.gitlab.read_components import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              
+              for key, value in result.items():
+                  releaseVariables[key] = value
+
+          - name: "1.2 - Lire le catalogue des environnements"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.gitlab.read_environments import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              
+              for key, value in result.items():
+                  releaseVariables[key] = value
+
+          - name: "1.3 - Valider la configuration"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys, json
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.validation.validate_config import (
+                  validate_configuration
+              )
+              from scripts.common.exceptions import ValidationError
+              
+              result = validate_configuration(
+                  components_yaml=releaseVariables['componentsYaml'],
+                  environments_yaml=releaseVariables['environmentsYaml'],
+                  selected_component=releaseVariables['componentName'],
+                  selected_environments=releaseVariables['targetEnvironments'],
+                  image_tag=releaseVariables['imageTag']
+              )
+              
+              if not result['valid']:
+                  raise ValidationError(
+                      "Validation échouée: {}".format(result['errors'])
+                  )
+              
+              comp = result['component']
+              config = {}
+              for k, v in comp.items():
+                  config[str(k)] = (
+                      str(v) if not isinstance(v, (list, dict))
+                      else json.dumps(v)
+                  )
+              releaseVariables['componentConfig'] = config
+
+          - name: "1.4 - Construire la matrice de déploiement"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys, json
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.validation.build_deployment_matrix import (
+                  build_deployment_matrix
+              )
+              
+              matrix = build_deployment_matrix(
+                  components_yaml=releaseVariables['componentsYaml'],
+                  environments_yaml=releaseVariables['environmentsYaml'],
+                  component_name=releaseVariables['componentName'],
+                  target_environments=releaseVariables['targetEnvironments'],
+                  image_tag=releaseVariables['imageTag']
+              )
+              
+              releaseVariables['argocdAppNames'] = [
+                  e['app_name'] for e in matrix
+              ]
+              releaseVariables['needsApproval'] = any(
+                  e['approval_required'] for e in matrix
+              )
+              releaseVariables['approvalEnvs'] = [
+                  e['environment'] for e in matrix
+                  if e['approval_required']
+              ]
+
+      # =====================================================
+      # PHASE 2: GITOPS
+      # =====================================================
+      - phase: "2 - Mise à jour GitOps"
+        color: "#FF9900"
+        tasks:
+          - name: "2.1 - Créer la branche de release"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.gitlab.create_branch import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables['releaseBranch'] = result['releaseBranch']
+
+          - name: "2.2 - Mettre à jour les values files"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.gitlab.update_values import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables.update(result)
+
+          - name: "2.3 - Créer la Merge Request"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.gitlab.create_merge_request import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables['mergeRequestIid'] = result['mergeRequestIid']
+              releaseVariables['mergeRequestUrl'] = result['mergeRequestUrl']
+
+          - name: "2.4 - Merger la MR"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.gitlab.merge_mr import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+
+      # =====================================================
+      # PHASE 3: DÉPLOIEMENT ARGOCD
+      # =====================================================
+      - phase: "3 - Déploiement ArgoCD"
+        color: "#00CC66"
+        tasks:
+          - name: "3.1 - Construire les specs ArgoCD"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.argocd.build_app_spec import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables['argocdAppSpecs'] = result['argocdAppSpecs']
+
+          - name: "3.2 - Créer/Mettre à jour les apps ArgoCD"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.argocd.create_application import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables['argocdCreateResults'] = (
+                  result['argocdCreateResults']
+              )
+
+          - name: "3.3 - Approbation (si nécessaire)"
+            type: xlrelease.GateTask
+            precondition: "releaseVariables['needsApproval'] == True"
+            description: |
+              Approbation requise pour: ${approvalEnvs}
+              Composant: ${componentName} v${imageTag}
+            conditions:
+              - name: "Approuvé par le responsable"
+                checked: false
+              - name: "Tests validés"
+                checked: false
+            team: "Release Managers"
+
+          - name: "3.4 - Sync ArgoCD (envs manuels)"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.argocd.sync_application import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables['syncResults'] = result['syncResults']
+
+      # =====================================================
+      # PHASE 4: VÉRIFICATION
+      # =====================================================
+      - phase: "4 - Vérification"
+        color: "#9933CC"
+        tasks:
+          - name: "4.1 - Attendre la synchronisation"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.argocd.wait_for_sync import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables['waitResults'] = result['waitResults']
+              releaseVariables['allHealthy'] = result['allHealthy']
+
+          - name: "4.2 - Health Checks applicatifs"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.argocd.health_check import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables['healthCheckResults'] = (
+                  result['healthCheckResults']
+              )
+
+      # =====================================================
+      # PHASE 5: REPORTING
+      # =====================================================
+      - phase: "5 - Reporting & Notification"
+        color: "#CC3333"
+        tasks:
+          - name: "5.1 - Générer le rapport"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.reporting.generate_report import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+              releaseVariables['deploymentReport'] = (
+                  result['deploymentReport']
+              )
+              releaseVariables['overallSuccess'] = (
+                  result['overallSuccess']
+              )
+
+          - name: "5.2 - Notification"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.reporting.notify import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
+
+          - name: "5.3 - Tag GitLab"
+            type: xlrelease.ScriptTask
+            script: |
+              import sys
+              sys.path.insert(0, '/opt/dai-release/scripts')
+              
+              from scripts.gitlab.create_tag import run_in_dai
+              result = run_in_dai(releaseVariables, configurationApi)
